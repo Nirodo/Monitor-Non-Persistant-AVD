@@ -1,141 +1,146 @@
-# PRTG-Monitoring für non-persistente AVD Session Hosts
+# Monitor non-persistent Azure Virtual Desktop session hosts with PRTG
 
-Überwachung von **Azure Virtual Desktop (AVD) Session Hosts**, die ständig neu gebaut werden (neue Namen, neue IPs), mit **PRTG Network Monitor**. Es werden keine Host-Devices in PRTG angelegt und ein Host, der gerade nicht existiert, macht nichts rot.
+Monitoring for **Azure Virtual Desktop (AVD) session hosts that are rebuilt all the time** (new names, new IPs) with **PRTG Network Monitor**. No per-host devices are needed in PRTG, and a host that does not exist right now never turns anything red.
 
-Erfasst werden pro Host und als Pool-Aggregat: **CPU, RAM, Festplatte (frei %/GB), Sessions (aktiv/getrennt/gesamt), Uptime** sowie eine **Pool-Übersicht** (Hosts online, kürzlich verschwundene Hosts, defekte Daten, Zustand des Empfängers).
+Collected per host and as pool aggregate: **CPU, RAM, disk (free % / GB), sessions (active / disconnected / total), uptime**, plus a **pool overview** (hosts online, recently vanished hosts, corrupt data, health of the receiver).
 
-> Hostnamen-Schema: `AVD-SH-<Zahl>` (z. B. `AVD-SH-01`, `AVD-SH-05`). Nur Hosts mit diesem Präfix werden erfasst (`-NamePattern`, anpassbar).
+> Host naming scheme: `AVD-SH-<number>` (e.g. `AVD-SH-01`, `AVD-SH-05`). Only hosts matching this pattern are collected (`-NamePattern`, configurable).
 
 ---
 
-## Das Problem und die Idee
+## The problem and the idea
 
-In PRTG hängen Sensoren normalerweise an einem Device = einem Host. Bei Hosts, die jeden Tag neu entstehen, bricht das:
-Host weg → Sensoren rot, neuer Host → manuell anlegen.
+In PRTG, sensors normally belong to a device = one host. With hosts that are re-created every day this breaks down:
+host gone → sensors red, new host → add it manually.
 
-**Lösung: Aggregator-Pattern.** Die Hosts **melden sich selbst** (Push). Die PRTG-Probe liest nur noch **Dateien** und baut daraus die Sensor-Kanäle. Es gibt **ein einziges virtuelles Device** „AVD Session Host Pool“. Wer sich nicht meldet, ist „nicht da“, aber das ist kein Fehler.
+**Solution: aggregator pattern.** The hosts **report themselves** (push). The PRTG probe only reads **files** and turns them into sensor channels. There is exactly **one virtual device** ("AVD Session Host Pool"). A host that stops reporting is simply "not there", which is not an error.
 
 ```
- AVD Session Hosts (Golden Image)             PRTG Probe                         PRTG Core/Master
- ┌──────────────────────────┐   Variante A    ┌──────────────────────────┐
- │ Scheduled Task (SYSTEM)  │ ── SMB-Share ─▶ │  Ordner/Share mit        │
+ AVD session hosts (golden image)             PRTG probe                         PRTG core / master
+ ┌──────────────────────────┐   Variant A     ┌──────────────────────────┐
+ │ Scheduled task (SYSTEM)  │ ── SMB share ─▶ │  Folder / share with     │
  │ Collect-AVDMetrics.ps1   │                 │  AVD-SH-xx.json          │
- │ jede Minute              │   Variante B    │      ▲                   │
- │                          │ ─ HTTPS-POST ─▶ │  Receive-AVDMetrics.ps1  │
- └──────────────────────────┘                 │  (nur Variante B)        │
-                                              │      │ liest             │        ┌────────────────────────┐
-                                              │  Get-AVDPoolMetrics.ps1 ─ JSON ──▶│ 1 Device "AVD Pool"    │
-                                              │  (EXE/Script Advanced)   │        │ 5 Sensoren, Lookup .ovl│
+ │ every minute             │   Variant B     │      ▲                   │
+ │                          │ ─ HTTPS POST ─▶ │  Receive-AVDMetrics.ps1  │
+ └──────────────────────────┘                 │  (variant B only)        │
+                                              │      │ reads             │        ┌────────────────────────┐
+                                              │  Get-AVDPoolMetrics.ps1 ─ JSON ──▶│ 1 device "AVD Pool"    │
+                                              │  (EXE/Script Advanced)   │        │ 5 sensors, lookup .ovl │
                                               └──────────────────────────┘        └────────────────────────┘
 ```
 
-| Variante | Wann | Wie kommen die Daten zur Probe? |
+| Variant | When to use | How does the data reach the probe? |
 |---|---|---|
-| **A: SMB-Share** | Hosts sind in einer AD-Domäne (Computerkonto kann auf die Share schreiben) | Hosts schreiben `<HOSTNAME>.json` auf eine Freigabe |
-| **B: HTTP-Push** | Hosts sind **Entra-joined** (kein Kerberos/SMB) oder keine Share gewünscht | Hosts senden per HTTPS-POST an einen kleinen Empfänger auf der Probe, der dieselben Dateien lokal ablegt |
+| **A: SMB share** | Hosts are joined to an AD domain (computer account can write to the share) | Hosts write `<HOSTNAME>.json` to a share |
+| **B: HTTP push** | Hosts are **Entra-joined** (no Kerberos/SMB) or you do not want a share | Hosts send an HTTPS POST to a small receiver on the probe, which stores the same files locally |
 
-Die Probe-Seite ist in beiden Varianten **identisch**; sie liest nur einen Ordner (`-SharePath`).
+The probe side is **identical** for both variants; it only reads a folder (`-SharePath`).
 
 ---
 
-## Was liegt wo
+## What goes where
 
-| Ordner / Datei | Läuft auf | Aufgabe |
+| Folder / file | Runs on | Purpose |
 |---|---|---|
-| `host/Collect-AVDMetrics.ps1` | **AVD-Hosts** | Sammelt CPU/RAM/Disk/Sessions/Uptime, schreibt JSON auf die Share (A) oder pusht per HTTPS (B) |
-| `host/Install-AVDCollectorTask.ps1` | **AVD-Hosts** (im Image-Build) | Legt den Scheduled Task an (jede Minute + beim Start), sichert den Ordner |
-| `receiver/Receive-AVDMetrics.ps1` | **Probe** (nur B) | HTTPS-Empfänger: prüft Token + Inhalt, schreibt `<HOST>.json` in den Posteingang |
-| `receiver/Install-AVDReceiver.ps1` | **Probe** (nur B) | Richtet Empfänger ein: Rechte, Token, TLS-Bindung, Firewall, Task |
-| `probe/Get-AVDPoolMetrics.ps1` | **Probe** | Der PRTG-Sensor: liest den Ordner, ignoriert veraltete Hosts, liefert PRTG-JSON |
-| `master/prtg.customlookup.avd.poolstate.ovl` | **PRTG Core** | Lookup „Pool Status“ (Keine Hosts online = neutral, nicht rot) |
+| `host/Collect-AVDMetrics.ps1` | **AVD hosts** | Collects CPU/RAM/disk/sessions/uptime, writes JSON to the share (A) or pushes it via HTTPS (B) |
+| `host/Install-AVDCollectorTask.ps1` | **AVD hosts** (during image build) | Registers the scheduled task (every minute + at startup), locks down the folder |
+| `receiver/Receive-AVDMetrics.ps1` | **Probe** (B only) | HTTPS receiver: validates token + content, writes `<HOST>.json` to the inbox |
+| `receiver/Install-AVDReceiver.ps1` | **Probe** (B only) | Sets up the receiver: permissions, token, TLS binding, firewall, task |
+| `probe/Get-AVDPoolMetrics.ps1` | **Probe** | The PRTG sensor: reads the folder, ignores stale hosts, returns PRTG JSON |
+| `master/prtg.customlookup.avd.poolstate.ovl` | **PRTG core** | Value lookup "Pool state" (no hosts online = neutral, not red) |
 
-Auf dem **Master** läuft kein Skript, dort liegt nur die Lookup-Datei.
+Nothing runs on the **master** (core server); it only needs the lookup file.
 
 ---
 
-## Anleitung
+## Setup guide
 
-### 0. Gemeinsam: Master (einmalig)
-`master/prtg.customlookup.avd.poolstate.ovl` nach `C:\Program Files (x86)\PRTG Network Monitor\lookups\custom\` kopieren (bei einem Cluster auf **jeden** Core-Knoten), dann
-**Setup → System Administration → Administrative Tools → „Load Lookups and File Lists“** (deutsch: Setup → Systemverwaltung → Verwaltungswerkzeuge; Bezeichnung je PRTG-Version).
+### 0. Both variants: master (once)
+Copy `master/prtg.customlookup.avd.poolstate.ovl` to `C:\Program Files (x86)\PRTG Network Monitor\lookups\custom\` (on **every** core node in a cluster), then run
+**Setup → System Administration → Administrative Tools → "Load Lookups and File Lists"** (exact name depends on the PRTG version).
 
-### Variante A: SMB-Share
+### Variant A: SMB share
 
-**1. Share anlegen** (z. B. auf einem Fileserver)
+**1. Create the share** (e.g. on a file server)
 ```powershell
 New-Item D:\Shares\PRTG-AVD -ItemType Directory
-New-SmbShare -Name 'PRTG-AVD$' -Path D:\Shares\PRTG-AVD -ChangeAccess 'DOMAIN\GRP-AVD-SessionHosts' -ReadAccess 'DOMAIN\<PROBE-RECHNER>$'
-# NTFS: GRP-AVD-SessionHosts = Ändern, Probe-Computerkonto (oder Dienstkonto) = Lesen
+New-SmbShare -Name 'PRTG-AVD$' -Path D:\Shares\PRTG-AVD -ChangeAccess 'DOMAIN\GRP-AVD-SessionHosts' -ReadAccess 'DOMAIN\<PROBE-COMPUTER>$'
+# NTFS: GRP-AVD-SessionHosts = Modify, probe computer account (or service account) = Read
 ```
-Die Hosts schreiben als SYSTEM, also als **Computerkonto**, es sind keine Passwörter im Image. Bewusst **nicht** „Domain Computers“ verwenden, sonst kann jeder Domänenrechner Dateien fälschen oder löschen. Die Computerkonten der Hosts in eine eigene AD-Gruppe aufnehmen.
+The hosts write as SYSTEM, i.e. as their **computer account**, so no passwords are stored in the image. Deliberately do **not** use "Domain Computers", otherwise any domain computer could forge or delete files. Put the computer accounts of the hosts into a dedicated AD group.
 
-**2. Image:** beim Image-Build einmalig als Admin
+**2. Image:** run once as administrator while building the image
 ```powershell
 .\Install-AVDCollectorTask.ps1 -SharePath '\\fileserver\PRTG-AVD$'
 ```
-Danach liegt der Collector unter `C:\ProgramData\AVD-PRTG\`, und der Task `AVD-PRTG-Collector` läuft nach jedem Neubau von selbst. Log: `C:\ProgramData\AVD-PRTG\collector.log`.
+The collector is installed to `C:\ProgramData\AVD-PRTG\` and the task `AVD-PRTG-Collector` runs by itself after every rebuild. Log: `C:\ProgramData\AVD-PRTG\collector.log`.
 
-**3. Probe:** Sensor-Skript einrichten (siehe unten) mit `-SharePath '\\fileserver\PRTG-AVD$'`.
+**3. Probe:** set up the sensor script (see below) with `-SharePath '\\fileserver\PRTG-AVD$'`.
 
-### Variante B: HTTP-Push (Entra-joined)
+### Variant B: HTTP push (Entra-joined hosts)
 
-Voraussetzungen: ein **TLS-Zertifikat** in `LocalMachine\My` der Probe, dessen Name (CN/SAN) die Hosts verwenden und dem die Hosts **vertrauen** (interne CA per Intune verteilen oder öffentliches Zertifikat), sowie Netzverbindung der Hosts zur Probe auf Port 8443.
+Prerequisites: a **TLS certificate** in `LocalMachine\My` on the probe whose name (CN/SAN) is the one the hosts use and which the hosts **trust** (distribute an internal CA via Intune, or use a public certificate), and network connectivity from the hosts to the probe on port 8443.
 
-**1. Empfänger auf der Probe** (als Admin)
+**1. Receiver on the probe** (as administrator)
 ```powershell
 .\Install-AVDReceiver.ps1 -CertThumbprint 'A1B2C3...' -AllowedSource '10.20.0.0/24'
 ```
-Das Skript legt an: Posteingang `C:\ProgramData\AVD-PRTG\inbox`, **Token** `C:\ProgramData\AVD-PRTG\receiver.key` (zufällig, nur SYSTEM/Admins/Network Service lesbar), URL-Reservierung und TLS-Bindung, eine Firewall-Regel (nur das AVD-Subnetz) und den Task `AVD-PRTG-Receiver` (Start beim Boot, Neustart bei Absturz).
+This creates: the inbox `C:\ProgramData\AVD-PRTG\inbox`, a random **token** `C:\ProgramData\AVD-PRTG\receiver.key` (readable only by SYSTEM / admins / Network Service), the URL reservation and TLS binding, a firewall rule (AVD subnet only) and the task `AVD-PRTG-Receiver` (starts at boot, restarts on failure).
 
-**2. Image:** den Token (Inhalt von `receiver.key`) ins Golden-Image-Build geben, einmalig als Admin
+**2. Image:** pass the token (content of `receiver.key`) to the golden image build and run once as administrator
 ```powershell
 .\Install-AVDCollectorTask.ps1 -PushUrl 'https://prtg-probe01.contoso.local:8443/avd/metrics' -TokenSourceFile .\receiver.key
 ```
-Der Token liegt auf den Hosts in `C:\ProgramData\AVD-PRTG\collector.key`, **nur für SYSTEM und Administratoren** lesbar (normale Benutzer der Multi-Session-Hosts nicht).
+On the hosts the token is stored in `C:\ProgramData\AVD-PRTG\collector.key`, readable **only by SYSTEM and administrators** (not by normal users of the multi-session hosts).
 
-**3. Probe:** Sensor-Skript einrichten (siehe unten) mit `-SharePath 'C:\ProgramData\AVD-PRTG\inbox'`.
+**3. Probe:** set up the sensor script (see below) with `-SharePath 'C:\ProgramData\AVD-PRTG\inbox'`.
 
-Wie der Empfänger Daten behandelt: Token-Prüfung (zeitkonstant), Hostname nur nach `-NamePattern` und Zeichen-Whitelist (kein Path-Traversal), nur bekannte Felder werden übernommen, max. 64 KB, und der **Zeitstempel setzt der Empfänger** (die Uhr der Hosts spielt keine Rolle). Ein Heartbeat (`_receiver.json`) zeigt in PRTG, ob der Empfänger lebt.
+How the receiver treats data: token check (constant-time), host name only according to `-NamePattern` and a character whitelist (no path traversal), only known fields are kept, max. 64 KB per request, and the **receiver sets the timestamp** (the clock of the hosts is irrelevant). A heartbeat (`_receiver.json`) shows in PRTG whether the receiver is alive.
 
-### Probe: Sensor-Skript und PRTG-Objekte (beide Varianten)
+### Probe: sensor script and PRTG objects (both variants)
 
-1. `probe/Get-AVDPoolMetrics.ps1` nach `C:\Program Files (x86)\PRTG Network Monitor\Custom Sensors\EXEXML\` **auf der Probe** kopieren und `Unblock-File` ausführen.
-2. Ausführungsrichtlinie: `Set-ExecutionPolicy RemoteSigned -Scope LocalMachine`. Je nach PRTG-Version läuft PowerShell 32- oder 64-bittig, die Richtlinie für beide setzen (`SysWOW64\WindowsPowerShell\v1.0\powershell.exe`).
-3. Die Probe liest den Ordner als ihr Dienstkonto (Standard: SYSTEM). Dieses Konto braucht Leserecht.
-4. In PRTG ein **Device „AVD Session Host Pool“** auf der Probe anlegen (Adresse `127.0.0.1`), **ohne Ping-/Auto-Discovery-Sensor**.
-5. Fünf Sensoren vom Typ **EXE/Script Advanced** (Intervall 60 s, Timeout ≥ 30 s):
+1. Copy `probe/Get-AVDPoolMetrics.ps1` to `C:\Program Files (x86)\PRTG Network Monitor\Custom Sensors\EXEXML\` **on the probe** and run `Unblock-File` on it.
+2. Execution policy: `Set-ExecutionPolicy RemoteSigned -Scope LocalMachine`. Depending on the PRTG version, PowerShell runs 32-bit or 64-bit; set the policy for both (`SysWOW64\WindowsPowerShell\v1.0\powershell.exe`).
+3. The probe reads the folder as its service account (default: SYSTEM). That account needs read access.
+4. In PRTG create a **device "AVD Session Host Pool"** on the probe (address `127.0.0.1`), **without ping / auto-discovery sensors**.
+5. Add five sensors of type **EXE/Script Advanced** (interval 60 s, timeout ≥ 30 s):
 
-| Sensor | Parameter |
+| Sensor | Parameters |
 |---|---|
-| AVD Pool Übersicht | `-Metric Overview -SharePath '<Ordner>'` |
-| AVD CPU | `-Metric CPU -PerHost -SharePath '<Ordner>'` |
-| AVD RAM | `-Metric RAM -PerHost -SharePath '<Ordner>'` |
-| AVD Disk C: | `-Metric Disk -Drive C: -PerHost -SharePath '<Ordner>'` |
-| AVD Sessions | `-Metric Sessions -PerHost -SharePath '<Ordner>'` |
+| AVD pool overview | `-Metric Overview -SharePath '<folder>'` |
+| AVD CPU | `-Metric CPU -PerHost -SharePath '<folder>'` |
+| AVD RAM | `-Metric RAM -PerHost -SharePath '<folder>'` |
+| AVD disk C: | `-Metric Disk -Drive C: -PerHost -SharePath '<folder>'` |
+| AVD sessions | `-Metric Sessions -PerHost -SharePath '<folder>'` |
 
-`-PerHost` erzeugt zusätzlich einen Kanal je Host (weglassen bei > 40 Hosts). Weitere Parameter: `-StaleMinutes` (Standard 3), `-NamePattern`. Den Ordner-Pfad alternativ im Skriptkopf als Standard setzen.
+`-PerHost` additionally creates one channel per host (omit it for more than 40 hosts). Other parameters: `-StaleMinutes` (default 3), `-NamePattern`. Alternatively set the default folder in the script header.
 
-**Test ohne PRTG:** `.\Get-AVDPoolMetrics.ps1 -Metric CPU -SharePath <Ordner> -PerHost` gibt das PRTG-JSON aus.
+**Test without PRTG:** `.\Get-AVDPoolMetrics.ps1 -Metric CPU -SharePath <folder> -PerHost` prints the PRTG JSON.
 
 ---
 
-## Verhalten und Grenzen
+## Behavior and limitations
 
-- **Rot nur bei echtem Fehler:** Der Ordner/die Share ist nicht lesbar. Keine oder wenige Hosts online → grün/neutral.
-- **Stiller Totalausfall wird sichtbar:** Kanal **„Dateien defekt“** (Warnung bei > 0: unlesbare/unplausible Dateien, Zeitstempel in der Zukunft) und in Variante B **„Receiver Alter“** (Warnung > 120 s, Fehler > 300 s) und **„Receiver abgelehnt“**.
-- **Alte Host-Kanäle:** Verschwindet ein Host, liefert sein Einzelkanal keinen Wert mehr, der Sensor bleibt grün. PRTG löscht Kanäle **nicht** automatisch. Bei oft wechselnden Namen sammeln sich mit `-PerHost` leere Kanäle an (dann `-PerHost` weglassen oder Sensor gelegentlich neu anlegen).
-- **Leerer Pool:** Aggregate wie „CPU max“ fehlen dann absichtlich, sonst würde z. B. „Disk frei min = 0“ falschen Alarm auslösen. Bitte im Test prüfen, dass PRTG fehlende Kanäle ohne Fehler hinnimmt.
-- **Limits** (CPU 80/95 %, RAM 85/95 %, Disk frei 15/10 %) übernimmt PRTG nur beim **Anlegen** eines Kanals.
-- **Max. ~50 Kanäle je Sensor** (PRTG-Empfehlung); das Skript kappt Einzelkanäle bei 50 und weist im Sensortext darauf hin.
-- **Uhrzeit:** Das Alter einer Datei ist der schlechtere Wert aus Zeitstempel im Inhalt und Änderungszeit der Datei; Zeitstempel in der Zukunft zählen als defekt. In Variante B setzt der Empfänger die Zeit.
-- **Sessions:** kommen aus der WMI-Perf-Klasse `LocalSessionManager\TerminalServices`. Einmal mit `quser` auf einem Host vergleichen (Session 0/Konsole?). Direkt nach Sysprep kann die Klasse kurz fehlen.
-- **Encoding:** Die `.ps1`-Dateien sind UTF-8 **mit BOM** (nötig für Windows PowerShell 5.1), beim Bearbeiten beibehalten. Die Sensorausgabe ist reines ASCII.
-- **Sicherheit Variante B:** Der Token steckt im Golden Image (Admins können ihn lesen). Bei Verdacht Token erneuern (`receiver.key` löschen, `Install-AVDReceiver.ps1` erneut ausführen, Image neu bauen). Für höhere Anforderungen wären Client-Zertifikate (mTLS, z. B. per Intune) der nächste Schritt.
-- **Nicht enthalten:** FSLogix-Profilcontainer, Dienste/Prozesse, AVD-Hostpool-Status aus Azure. Weitere Metriken lassen sich als zusätzlicher `-Metric`-Wert ergänzen.
+- **Red only for real errors:** the folder/share is not readable. No or few hosts online → green / neutral.
+- **A silent total failure becomes visible:** channel **"Corrupt files"** (warning if > 0: unreadable/implausible files, timestamps in the future, missing read permission) and, in variant B, **"Receiver age"** (warning > 120 s, error > 300 s) and **"Receiver rejected"**.
+- **Old host channels:** when a host disappears, its per-host channel simply stops delivering values and the sensor stays green. PRTG does **not** delete channels automatically. With frequently changing names, empty channels accumulate when using `-PerHost` (then omit `-PerHost` or re-create the sensor now and then).
+- **Empty pool:** aggregates such as "CPU max" are deliberately omitted in that case, otherwise e.g. "disk free min = 0" would raise a false alarm. Please verify in a test that PRTG accepts missing channels without an error.
+- **Limits** (CPU 80/95 %, RAM 85/95 %, disk free 15/10 %) are only applied by PRTG when a channel is **created**.
+- **Max. ~50 channels per sensor** (PRTG recommendation); the script caps per-host channels at 50 and says so in the sensor message.
+- **Time:** the age of a file is the worse of the timestamp inside the file and the file's modification time; timestamps in the future count as corrupt. In variant B the receiver sets the time.
+- **Sessions** come from the WMI performance class `LocalSessionManager\TerminalServices`. Compare once with `quser` on a host (is session 0 / console counted?). Right after sysprep the class may be briefly missing.
+- **Unicode / international:** the sensor output is pure ASCII (non-ASCII characters are `\uXXXX`-escaped), so umlauts and other Unicode characters in paths (e.g. `-SharePath '\\server\Freigabe-Übersicht'`) or messages work regardless of console encoding, and the collectors/receiver are language independent (no localized counter names). Channel names and messages are in English. Host names are limited to ASCII by `-NamePattern` and the receiver's whitelist.
+- **File encoding:** the `.ps1` files are UTF-8 **with BOM** (required by Windows PowerShell 5.1); keep it when editing.
+- **Security of variant B:** the token is part of the golden image (administrators can read it). If in doubt, rotate it (delete `receiver.key`, run `Install-AVDReceiver.ps1` again, rebuild the image). For stricter requirements, client certificates (mTLS, e.g. via Intune) would be the next step.
+- **Not included:** FSLogix profile containers, services/processes, AVD host pool status from Azure. More metrics can be added as additional `-Metric` values.
 
-## Teststatus
+## Test status
 
-- `probe/Get-AVDPoolMetrics.ps1` wurde mit PowerShell 7 gegen Beispieldaten getestet: alle 5 Metriken, leerer Pool, fehlende Share, defekte Datei, kaputte Werte, Zeitstempel in der Zukunft, veraltete Hosts.
-- `receiver/Receive-AVDMetrics.ps1` wurde live getestet (HTTP statt HTTPS, ohne Windows): gültige Requests, falsches/fehlendes Token, Path-Traversal im Hostnamen, fremder Hostname, kaputtes JSON, falsche Methode/Pfad, zu große Anfrage.
-- Ein unabhängiger Review der Skripte wurde durchgeführt, die Befunde sind eingearbeitet.
-- **Nicht** auf echtem Windows/PRTG getestet: `host/*` (Collector, Task-Installation), `receiver/Install-AVDReceiver.ps1` (netsh/Firewall/Task) und die Ausführung unter Windows PowerShell 5.1. Bitte vor dem Rollout auf einem Test-Host und der Probe prüfen.
+- `probe/Get-AVDPoolMetrics.ps1` was tested with PowerShell 7 against sample data: all 5 metrics, empty pool, missing share, corrupt file, invalid values, timestamps in the future, stale hosts, Unicode paths.
+- `receiver/Receive-AVDMetrics.ps1` was tested live (HTTP instead of HTTPS, no Windows): valid requests, wrong/missing token, path traversal in the host name, foreign host name, invalid JSON, wrong method/path, oversized request.
+- An independent review of the scripts was done and its findings were incorporated.
+- **Not** tested on real Windows/PRTG: `host/*` (collector, task installation), `receiver/Install-AVDReceiver.ps1` (netsh / firewall / task) and execution under Windows PowerShell 5.1. Please verify on a test host and the probe before rolling out.
+
+## License
+
+No license has been chosen yet; add a `LICENSE` file (e.g. MIT) if you want others to reuse the scripts.

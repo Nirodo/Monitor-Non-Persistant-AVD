@@ -1,21 +1,22 @@
 ﻿<#
 .SYNOPSIS
-    Läuft auf jedem AVD Session Host (Teil des Golden Images).
-    Sammelt lokale Kennzahlen und legt sie als <HOSTNAME>.json auf einer zentralen Freigabe ab.
+    Runs on every AVD session host (part of the golden image).
+    Collects local metrics and either writes them as <HOSTNAME>.json to a central share (SMB variant)
+    or pushes them via HTTPS to the receiver (HTTP-push variant, e.g. for Entra-joined hosts).
 
 .DESCRIPTION
-    - Läuft nur auf Hosts, deren Name zu -NamePattern passt (Standard: AVD-SH-<Zahl>).
-    - Wird per Scheduled Task (SYSTEM) jede Minute gestartet (siehe Install-AVDCollectorTask.ps1).
-    - Schreibt atomar (erst .tmp, dann Rename), damit die Probe nie halbe Dateien liest.
-    - Räumt alte JSON-Dateien verschwundener Hosts auf (älter als -CleanupAfterHours).
-    - Sprachunabhängig (keine lokalisierten Performance-Counter-Pfade).
+    - Only runs on hosts whose name matches -NamePattern (default: AVD-SH-<number>).
+    - Started every minute by a scheduled task (SYSTEM), see Install-AVDCollectorTask.ps1.
+    - Writes atomically (.tmp first, then replace) so the probe never reads half-written files.
+    - Cleans up old JSON files of vanished hosts (older than -CleanupAfterHours), SMB variant only.
+    - Language independent (no localized performance counter paths), works on non-English Windows.
 #>
 [CmdletBinding()]
 param(
-    [string]$SharePath        = '\\FILESERVER\PRTG-AVD$',   # <-- anpassen
-    [string]$NamePattern      = '^AVD-SH-\d+$',
+    [string]$SharePath         = '\\FILESERVER\PRTG-AVD$',   # <-- adjust (SMB variant)
+    [string]$NamePattern       = '^AVD-SH-\d+$',
     [int]   $CleanupAfterHours = 24,
-    # HTTP-Push (fuer Entra-joined Hosts ohne SMB-Zugriff): wenn gesetzt, wird gepusht statt auf die Share geschrieben
+    # HTTP push (for Entra-joined hosts without SMB access): if set, push instead of writing to the share
     [string]$PushUrl           = '',
     [string]$TokenFile         = (Join-Path $env:ProgramData 'AVD-PRTG\collector.key'),
     [int]   $TimeoutSec        = 20
@@ -25,7 +26,7 @@ $ErrorActionPreference = 'Stop'
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
 
 $hostName = $env:COMPUTERNAME
-if ($hostName -notmatch $NamePattern) { exit 0 }   # Sicherheitsnetz: nur AVD-SH-*
+if ($hostName -notmatch $NamePattern) { exit 0 }   # safety net: only AVD-SH-* hosts
 
 $logDir  = Join-Path $env:ProgramData 'AVD-PRTG'
 $logFile = Join-Path $logDir 'collector.log'
@@ -38,7 +39,7 @@ function Write-Log([string]$msg) {
 }
 
 try {
-    # --- CPU: Mittelwert aus 3 Messungen im 1s-Abstand -------------------------------------
+    # --- CPU: average of 3 samples, 1 s apart ----------------------------------------------
     $cpu = $null
     try {
         $pc = New-Object System.Diagnostics.PerformanceCounter('Processor', '% Processor Time', '_Total')
@@ -57,7 +58,7 @@ try {
     $memUsed  = $memTotal - $memFree
     $uptimeH  = [math]::Round(((Get-Date) - $os.LastBootUpTime).TotalHours, 1)
 
-    # --- Disks (nur lokale Festplatten) ----------------------------------------------------
+    # --- Disks (local fixed disks only) ----------------------------------------------------
     $disks = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Where-Object { $_.Size -gt 0 } | ForEach-Object {
         [ordered]@{
             drive       = $_.DeviceID
@@ -67,14 +68,14 @@ try {
         }
     })
 
-    # --- Sessions (sprachunabhängig über WMI-Perf-Klasse) ----------------------------------
+    # --- Sessions (language independent, via WMI performance class) ------------------------
     $sessions = [ordered]@{ active = $null; disconnected = $null; total = $null }
     try {
         $ts = Get-CimInstance Win32_PerfFormattedData_LocalSessionManager_TerminalServices
         $sessions.active       = [int]$ts.ActiveSessions
         $sessions.disconnected = [int]$ts.InactiveSessions
         $sessions.total        = [int]$ts.TotalSessions
-    } catch { Write-Log "Sessions nicht lesbar: $($_.Exception.Message)" }
+    } catch { Write-Log "Sessions not readable: $($_.Exception.Message)" }
 
     $payload = [ordered]@{
         schema         = 1
@@ -91,7 +92,7 @@ try {
     $json = $payload | ConvertTo-Json -Depth 5
 
     if ($PushUrl) {
-        # --- HTTP-Push an den Empfaenger (Receive-AVDMetrics.ps1) ------------------------------
+        # --- HTTP push to the receiver (Receive-AVDMetrics.ps1) ----------------------------
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $token = (Get-Content -LiteralPath $TokenFile -Raw).Trim()
         $body  = (New-Object Text.UTF8Encoding($false)).GetBytes($json)
@@ -100,20 +101,20 @@ try {
         exit 0
     }
 
-    # --- Atomar auf die Freigabe schreiben -------------------------------------------------
+    # --- Write atomically to the share -----------------------------------------------------
     $final = Join-Path $SharePath "$hostName.json"
     $tmp   = Join-Path $SharePath "$hostName.json.tmp"
     [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
-    # Atomarer Austausch (Move-Item -Force loescht unter PS 5.1 erst das Ziel)
+    # Atomic replace (Move-Item -Force deletes the target first on PS 5.1)
     if (Test-Path -LiteralPath $final) { [IO.File]::Replace($tmp, $final, $null) } else { [IO.File]::Move($tmp, $final) }
 
-    # --- Aufräumen: Dateien alter/umbenannter Hosts ----------------------------------------
+    # --- Clean up: files of old/renamed hosts ----------------------------------------------
     Get-ChildItem -Path $SharePath -File -ErrorAction SilentlyContinue |
         Where-Object { ($_.Name -replace '\.json(\.tmp)?$', '') -match $NamePattern -and $_.Name -match '\.json(\.tmp)?$' -and
                        $_.LastWriteTimeUtc -lt (Get-Date).ToUniversalTime().AddHours(-$CleanupAfterHours) } |
         Remove-Item -Force -ErrorAction SilentlyContinue
 }
 catch {
-    Write-Log "FEHLER: $($_.Exception.Message)"
+    Write-Log "ERROR: $($_.Exception.Message)"
     exit 1
 }

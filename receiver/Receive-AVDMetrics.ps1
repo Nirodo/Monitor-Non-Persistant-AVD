@@ -1,16 +1,16 @@
 ﻿<#
 .SYNOPSIS
-    HTTP-Push-Variante: Empfaenger fuer Entra-joined Session Hosts (laeuft auf der PROBE bzw. einem Server im Netz).
-    Nimmt JSON per HTTPS-POST an, prueft Token + Inhalt, schreibt <HOSTNAME>.json in einen lokalen Ordner
-    (denselben, den Get-AVDPoolMetrics.ps1 per -SharePath liest).
+    HTTP-push variant: receiver for Entra-joined session hosts (runs on the PROBE or a server in the same network).
+    Accepts JSON via HTTPS POST, validates token + content and writes <HOSTNAME>.json to a local folder
+    (the same folder that Get-AVDPoolMetrics.ps1 reads via -SharePath).
 
 .DESCRIPTION
-    - Authentisierung: Pre-Shared Token im Header X-AVD-Token (Vergleich zeitkonstant). TLS ist Pflicht (Prefix https://).
-    - Der Hostname kommt aus dem JSON, wird aber strikt gegen -NamePattern und ein Zeichen-Whitelist geprueft
-      (kein Path-Traversal). Nur bekannte Felder werden uebernommen (Whitelist), alles andere wird verworfen.
-    - Der Zeitstempel wird vom EMPFAENGER gesetzt (Uhr der Hosts ist egal).
-    - Schreibt alle ~30 s einen Heartbeat (_receiver.json); die Probe zeigt dessen Alter (Ausfall des Empfaengers faellt auf).
-    - Raeumt Dateien alter/umbenannter Hosts auf (-CleanupAfterHours).
+    - Authentication: pre-shared token in the X-AVD-Token header (constant-time comparison). TLS is required (https:// prefix).
+    - The host name comes from the JSON but is strictly checked against -NamePattern and a character whitelist
+      (no path traversal). Only known fields are kept (whitelist), everything else is discarded.
+    - The timestamp is set by the RECEIVER (the clock of the hosts does not matter).
+    - Writes a heartbeat (_receiver.json) about every 30 s; the probe shows its age, so an outage of the receiver is visible.
+    - Removes files of old/renamed hosts (-CleanupAfterHours).
 #>
 [CmdletBinding()]
 param(
@@ -35,12 +35,12 @@ function Write-Log([string]$msg) {
 
 if (-not (Test-Path -LiteralPath $InboxPath)) { New-Item -ItemType Directory -Path $InboxPath -Force | Out-Null }
 $token = (Get-Content -LiteralPath $TokenFile -Raw).Trim()
-if ($token.Length -lt 16) { throw 'Token zu kurz (mind. 16 Zeichen).' }
+if ($token.Length -lt 16) { throw 'Token too short (at least 16 characters).' }
 $sha = [Security.Cryptography.SHA256]::Create()
 $tokenHash = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($token))
 
 function Test-Token([string]$provided) {
-    # Hash beider Werte, dann zeitkonstanter Vergleich
+    # Hash both values, then compare in constant time
     $h = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes([string]$provided))
     $diff = 0
     for ($i = 0; $i -lt $tokenHash.Length; $i++) { $diff = $diff -bor ($h[$i] -bxor $tokenHash[$i]) }
@@ -57,7 +57,7 @@ function Send-Status($res, [int]$code, [string]$msg = '') {
     }
 }
 
-# Erwarteter Pfad aus dem Prefix ableiten (https://+:8443/avd/ -> /avd/metrics)
+# Derive the expected path from the prefix (https://+:8443/avd/ -> /avd/metrics)
 $basePath = ([Uri]($Prefix -replace '\+|\*', 'localhost')).AbsolutePath
 $expectedPath = $basePath.TrimEnd('/') + '/metrics'
 
@@ -83,10 +83,10 @@ function Invoke-Cleanup {
 }
 
 function Save-Metrics($raw) {
-    # liefert $null bei Erfolg, sonst Fehlertext
-    try { $d = $raw | ConvertFrom-Json } catch { return 'ungueltiges JSON' }
+    # returns $null on success, otherwise an error text
+    try { $d = $raw | ConvertFrom-Json } catch { return 'invalid JSON' }
     $hostName = ([string]$d.host).Trim().ToUpperInvariant()
-    if ($hostName -notmatch '^[A-Z0-9-]{1,63}$' -or $hostName -notmatch $NamePattern) { return 'Hostname nicht erlaubt' }
+    if ($hostName -notmatch '^[A-Z0-9-]{1,63}$' -or $hostName -notmatch $NamePattern) { return 'host name not allowed' }
 
     $disks = @()
     foreach ($dk in @($d.disks | Select-Object -First 16)) {
@@ -97,7 +97,7 @@ function Save-Metrics($raw) {
     $clean = [ordered]@{
         schema         = 1
         host           = $hostName
-        timestampUtc   = (Get-Date).ToUniversalTime().ToString('o')     # Empfangszeit, nicht die Uhr des Hosts
+        timestampUtc   = (Get-Date).ToUniversalTime().ToString('o')     # time of receipt, not the host's clock
         cpuPercent     = (ConvertTo-NumOrNull $d.cpuPercent)
         memTotalMB     = (ConvertTo-NumOrNull $d.memTotalMB)
         memUsedMB      = (ConvertTo-NumOrNull $d.memUsedMB)
@@ -117,7 +117,7 @@ function Save-Metrics($raw) {
 $listener = New-Object System.Net.HttpListener
 $listener.Prefixes.Add($Prefix)
 $listener.Start()
-Write-Log "Empfaenger gestartet: $Prefix -> $InboxPath"
+Write-Log "Receiver started: $Prefix -> $InboxPath"
 Write-Heartbeat
 
 try {
@@ -130,10 +130,10 @@ try {
         try {
             if ($req.Url.AbsolutePath -ine $expectedPath)        { Send-Status $res 404 'not found'; $script:rejected++; continue }
             if ($req.HttpMethod -ne 'POST')                      { Send-Status $res 405 'method not allowed'; $script:rejected++; continue }
-            if (-not (Test-Token $req.Headers['X-AVD-Token']))   { Send-Status $res 401 'unauthorized'; $script:rejected++; Write-Log "401 von $ip"; continue }
+            if (-not (Test-Token $req.Headers['X-AVD-Token']))   { Send-Status $res 401 'unauthorized'; $script:rejected++; Write-Log "401 from $ip"; continue }
             if ($req.ContentLength64 -gt $MaxBodyBytes)          { Send-Status $res 413 'too large'; $script:rejected++; continue }
 
-            # Body mit hartem Limit lesen (auch bei chunked)
+            # Read the body with a hard limit (also for chunked requests)
             $ms = New-Object IO.MemoryStream
             $buf = New-Object byte[] 4096
             $tooBig = $false
@@ -144,14 +144,14 @@ try {
             if ($tooBig) { Send-Status $res 413 'too large'; $script:rejected++; continue }
 
             $err = Save-Metrics ([Text.Encoding]::UTF8.GetString($ms.ToArray()))
-            if ($err) { Send-Status $res 400 $err; $script:rejected++; Write-Log "400 von ${ip}: $err" }
+            if ($err) { Send-Status $res 400 $err; $script:rejected++; Write-Log "400 from ${ip}: $err" }
             else      { Send-Status $res 204; $script:accepted++ }
         }
-        catch { Write-Log "FEHLER ($ip): $($_.Exception.Message)"; try { Send-Status $res 500 'error' } catch { } }
+        catch { Write-Log "ERROR ($ip): $($_.Exception.Message)"; try { Send-Status $res 500 'error' } catch { } }
         finally { try { $res.Close() } catch { }; Invoke-Cleanup }
     }
 }
 finally {
     $listener.Stop(); $listener.Close()
-    Write-Log 'Empfaenger beendet'
+    Write-Log 'Receiver stopped'
 }

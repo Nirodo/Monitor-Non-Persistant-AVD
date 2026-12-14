@@ -3,9 +3,9 @@
              xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
              xsi:noNamespaceSchemaLocation="PaeValueLookup.xsd">
   <Lookups>
-    <!-- Mindestens ein Session Host liefert aktuelle Daten -->
-    <SingleInt state="Ok"   value="0">Pool aktiv</SingleInt>
-    <!-- Kein Host online (heruntergefahren / Rebuild / Nacht-Skalierung): bewusst NEUTRAL, nicht rot -->
-    <SingleInt state="None" value="1">Keine Hosts online</SingleInt>
+    <!-- At least one session host delivers current data -->
+    <SingleInt state="Ok"   value="0">Pool active</SingleInt>
+    <!-- No host online (shut down / rebuild / night-time scale-in): deliberately NEUTRAL, not red -->
+    <SingleInt state="None" value="1">No hosts online</SingleInt>
   </Lookups>
 </ValueLookup>
