@@ -1,0 +1,4 @@
+# lokale Testdaten/Logs
+*.log
+*.key
+*.tmp

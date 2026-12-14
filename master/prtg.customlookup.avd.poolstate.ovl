@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ValueLookup id="prtg.customlookup.avd.poolstate" desiredValue="0" undefinedState="Warning"
+             xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+             xsi:noNamespaceSchemaLocation="PaeValueLookup.xsd">
+  <Lookups>
+    <!-- Mindestens ein Session Host liefert aktuelle Daten -->
+    <SingleInt state="Ok"   value="0">Pool aktiv</SingleInt>
+    <!-- Kein Host online (heruntergefahren / Rebuild / Nacht-Skalierung): bewusst NEUTRAL, nicht rot -->
+    <SingleInt state="None" value="1">Keine Hosts online</SingleInt>
+  </Lookups>
+</ValueLookup>
