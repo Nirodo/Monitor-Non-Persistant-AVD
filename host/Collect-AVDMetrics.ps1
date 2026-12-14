@@ -19,7 +19,8 @@ param(
     # HTTP push (for Entra-joined hosts without SMB access): if set, push instead of writing to the share
     [string]$PushUrl           = '',
     [string]$TokenFile         = (Join-Path $env:ProgramData 'AVD-PRTG\collector.key'),
-    [int]   $TimeoutSec        = 20
+    [int]   $TimeoutSec        = 20,
+    [int]   $MaxJitterSec      = 20   # random delay so that not all hosts send in the same second
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,6 +40,9 @@ function Write-Log([string]$msg) {
 }
 
 try {
+    # before measuring, so the timestamp stays fresh
+    if ($MaxJitterSec -gt 0) { Start-Sleep -Milliseconds (Get-Random -Maximum ($MaxJitterSec * 1000)) }
+
     # --- CPU: average of 3 samples, 1 s apart ----------------------------------------------
     $cpu = $null
     try {

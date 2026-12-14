@@ -73,7 +73,7 @@ The hosts write as SYSTEM, i.e. as their **computer account**, so no passwords a
 ```powershell
 .\Install-AVDCollectorTask.ps1 -SharePath '\\fileserver\PRTG-AVD$'
 ```
-The collector is installed to `C:\ProgramData\AVD-PRTG\` and the task `AVD-PRTG-Collector` runs by itself after every rebuild. Log: `C:\ProgramData\AVD-PRTG\collector.log`.
+The collector is installed to `C:\ProgramData\AVD-PRTG\` and the task `AVD-PRTG-Collector` runs by itself after every rebuild. Each run waits a random 0–20 s (`-MaxJitterSec`) so that the hosts do not all send at once. Log: `C:\ProgramData\AVD-PRTG\collector.log`.
 
 **3. Probe:** set up the sensor script (see below) with `-SharePath '\\fileserver\PRTG-AVD$'`.
 
@@ -95,7 +95,7 @@ On the hosts the token is stored in `C:\ProgramData\AVD-PRTG\collector.key`, rea
 
 **3. Probe:** set up the sensor script (see below) with `-SharePath 'C:\ProgramData\AVD-PRTG\inbox'`.
 
-How the receiver treats data: token check (constant-time), host name only according to `-NamePattern` and a character whitelist (no path traversal), only known fields are kept, values outside their plausible range are dropped, max. 64 KB per request, max. 500 hosts (`-MaxHosts`), and the **receiver sets the timestamp** (the clock of the hosts is irrelevant). A heartbeat (`_receiver.json`) shows in PRTG whether the receiver is alive.
+How the receiver treats data: token check (constant-time), host name only according to `-NamePattern` and a character whitelist (no path traversal), only known fields are kept, values outside their plausible range are dropped, max. 64 KB per request, max. 500 hosts active within the last hour (`-MaxHosts`, also a parameter of the installer), and the **receiver sets the timestamp** (the clock of the hosts is irrelevant). A heartbeat (`_receiver.json`) shows in PRTG whether the receiver is alive.
 
 ### Probe: sensor script and PRTG objects (both variants)
 
@@ -137,7 +137,7 @@ How the receiver treats data: token check (constant-time), host name only accord
 
 ## Test status
 
-- Tested on German Windows 11 with Windows PowerShell 5.1 and PowerShell 7: collector to folder and via HTTP (localhost, no TLS) to the receiver including repeated writes, implausible values, heartbeat under load, host limit, all 5 sensor metrics.
+- Tested on German Windows 11 with Windows PowerShell 5.1 and PowerShell 7: collector to folder and via HTTP (localhost, no TLS) to the receiver including repeated writes, implausible values, heartbeat under load, host limit, all 5 sensor metrics, pool with a single host, logging of a failed receiver start.
 - **Not** tested: both install scripts for real (task, netsh, firewall, permissions), HTTPS binding, PRTG itself, AVD multi-session hosts. Please verify on a test host and the probe before rolling out.
 
 ## License

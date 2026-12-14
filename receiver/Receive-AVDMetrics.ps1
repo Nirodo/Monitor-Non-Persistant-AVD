@@ -26,8 +26,6 @@ param(
 $ErrorActionPreference = 'Stop'
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
 
-if ($Prefix -notmatch '^https://|^http://(localhost|127\.0\.0\.1)[:/]') { throw 'Prefix must be https:// (http only on localhost for tests).' }
-
 # Own subfolder: the receiver account may write there, but not into the script folder
 $logFile = Join-Path (Split-Path -Parent $InboxPath) 'logs\receiver.log'
 function Write-Log([string]$msg) {
@@ -38,7 +36,10 @@ function Write-Log([string]$msg) {
         Add-Content -LiteralPath $logFile -Value ('{0:u} {1}' -f (Get-Date).ToUniversalTime(), $msg)
     } catch { }
 }
+# Logs every unhandled error, e.g. a failed start (port in use, missing URL reservation or token)
+trap { Write-Log "FATAL: $($_.Exception.Message)"; break }
 
+if ($Prefix -notmatch '^https://|^http://(localhost|127\.0\.0\.1)[:/]') { throw 'Prefix must be https:// (http only on localhost for tests).' }
 if (-not (Test-Path -LiteralPath $InboxPath)) { New-Item -ItemType Directory -Path $InboxPath -Force | Out-Null }
 $token = (Get-Content -LiteralPath $TokenFile -Raw).Trim()
 if ($token.Length -lt 16) { throw 'Token too short (at least 16 characters).' }
@@ -72,6 +73,7 @@ $script:accepted = 0
 $script:rejected = 0
 $script:lastClean = [datetime]::MinValue
 $script:lastBeat  = [datetime]::MinValue
+$script:last401   = [datetime]::MinValue
 
 function Write-Heartbeat {
     if (((Get-Date) - $script:lastBeat).TotalSeconds -lt 25) { return }
@@ -119,7 +121,12 @@ function Save-Metrics($raw) {
     $json  = $clean | ConvertTo-Json -Depth 5
     $final = Join-Path $InboxPath "$hostName.json"
     $tmp   = Join-Path $InboxPath "$hostName.json.tmp"
-    if (-not (Test-Path -LiteralPath $final) -and @(Get-ChildItem -LiteralPath $InboxPath -Filter '*.json' -File).Count -gt $MaxHosts) { return 'too many hosts' }
+    if (-not (Test-Path -LiteralPath $final)) {
+        # only recently active hosts count: files of rebuilt hosts stay for hours and must not lock out new ones
+        $since  = (Get-Date).ToUniversalTime().AddHours(-1)
+        $active = @(Get-ChildItem -LiteralPath $InboxPath -Filter '*.json' -File | Where-Object { $_.Name -ne '_receiver.json' -and $_.LastWriteTimeUtc -gt $since })
+        if ($active.Count -ge $MaxHosts) { return 'too many hosts' }
+    }
     [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
     # [NullString]::Value: a plain $null becomes "" and Replace throws. Retry: the probe may hold the file briefly.
     for ($try = 1; ; $try++) {
@@ -141,14 +148,18 @@ try {
     while ($listener.IsListening) {
         $ar = $listener.BeginGetContext($null, $null)
         while (-not $ar.AsyncWaitHandle.WaitOne(30000)) { Write-Heartbeat; Invoke-Cleanup }
-        $ctx = $listener.EndGetContext($ar)
-        $req = $ctx.Request; $res = $ctx.Response
-        $ip  = $req.RemoteEndPoint.Address
+        $res = $null; $ip = $null
         try {
+            $ctx = $listener.EndGetContext($ar)
+            $req = $ctx.Request; $res = $ctx.Response
+            $ip  = $req.RemoteEndPoint.Address
             # 404/405 are port scans, not rejected host data: not counted
             if ($req.Url.AbsolutePath -ine $expectedPath)        { Send-Status $res 404 'not found'; continue }
             if ($req.HttpMethod -ne 'POST')                      { Send-Status $res 405 'method not allowed'; continue }
-            if (-not (Test-Token $req.Headers['X-AVD-Token']))   { Send-Status $res 401 'unauthorized'; $script:rejected++; Write-Log "401 from $ip"; continue }
+            if (-not (Test-Token $req.Headers['X-AVD-Token']))   { Send-Status $res 401 'unauthorized'; $script:rejected++
+                # at most one log line per minute: a flood must not slow down or rotate away the log
+                if (((Get-Date) - $script:last401).TotalSeconds -ge 60) { $script:last401 = Get-Date; Write-Log "401 from $ip" }
+                continue }
             if ($req.ContentLength64 -gt $MaxBodyBytes)          { Send-Status $res 413 'too large'; $script:rejected++; continue }
 
             # Read the body with a hard limit (also for chunked requests)

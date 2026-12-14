@@ -106,6 +106,8 @@ foreach ($f in $files) {
         $d = Read-SharedText $f.FullName | ConvertFrom-Json
         # PS 5.1 returns a string, PS 7 converts ISO strings to DateTime on its own
         $raw = $d.timestampUtc
+        # No offset in the text = UTC, the same as the string branch below
+        if ($raw -is [datetime] -and $raw.Kind -eq 'Unspecified') { $raw = [datetime]::SpecifyKind($raw, 'Utc') }
         $ts  = if ($raw -is [datetime]) { [DateTimeOffset]::new($raw.ToUniversalTime()) }
                else { [DateTimeOffset]::Parse([string]$raw, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal) }
         # Age: timestamp inside the file AND file modification time (clock of the file server) -> the worse value counts
@@ -142,7 +144,8 @@ $txt = ''
 $truncated = $false
 
 # Only consider hosts with a valid value (null = collector could not determine it)
-function Get-Valid([string]$prop) { @($hosts | Where-Object { $null -ne $_.$prop }) }
+# The leading comma keeps a single result an array (PS 5.1 has no .Count on a lone object)
+function Get-Valid([string]$prop) { ,@($hosts | Where-Object { $null -ne $_.$prop }) }
 
 switch ($Metric) {
 
@@ -237,7 +240,8 @@ switch ($Metric) {
             $u = Get-Valid 'uptimeHours'
             if ($u.Count -gt 0) { $ch.Add((New-Chan 'Longest uptime' ([math]::Round(($u | ForEach-Object { $_.uptimeHours } | Measure-Object -Maximum).Maximum,1)) 'TimeHours' 1)) }
             $ch.Add((New-Chan 'Oldest data' ([int](($hosts | ForEach-Object { [int]$_.ageSec } | Measure-Object -Maximum).Maximum)) 'TimeSeconds'))
-            $txt = "$n hosts online: " + (($hosts | ForEach-Object { $_.host }) -join ', ')
+            $txt = "$n hosts online: " + (($hosts | Select-Object -First 30 | ForEach-Object { $_.host }) -join ', ')   # short, so warnings stay visible
+            if ($n -gt 30) { $txt += ", and $($n - 30) more" }
         }
     }
 }
