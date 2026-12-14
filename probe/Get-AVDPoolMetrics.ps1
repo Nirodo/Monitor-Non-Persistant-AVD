@@ -40,6 +40,7 @@ try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch {
 $SharePath = $SharePath.Trim("'", '"')
 $Drive     = $Drive.Trim("'", '"')
 if ($Drive -notmatch ':$') { $Drive += ':' }
+$Drive     = $Drive.ToUpperInvariant()   # part of the channel name: d: and D: would create two channels
 
 function ConvertTo-AsciiJson([string]$json) {
     # Escape non-ASCII as \uXXXX -> output is independent of the console encoding
@@ -88,11 +89,21 @@ $now   = [DateTimeOffset]::UtcNow
 $live  = New-Object System.Collections.Generic.List[object]
 $stale = 0
 $bad   = 0   # corrupt / unreadable / implausible files
-function ConvertTo-NumOrNull($v) { try { if ($null -eq $v -or "$v" -eq '') { $null } else { [double]$v } } catch { $null } }
+# Outside 0..$max (including NaN and Infinity) = no value
+function ConvertTo-NumOrNull($v, [double]$max = 1e9) { try { if ($null -eq $v -or "$v" -eq '') { return $null }; $n = [double]$v; if ($n -ge 0 -and $n -le $max) { $n } else { $null } } catch { $null } }
+# Shared read so the writers can replace the file meanwhile; retry if we hit the replace itself
+function Read-SharedText([string]$path) {
+    for ($try = 1; ; $try++) {
+        try {
+            $fs = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete')
+            try { return (New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)).ReadToEnd() } finally { $fs.Dispose() }
+        } catch { if ($try -ge 3) { throw }; Start-Sleep -Milliseconds 100 }
+    }
+}
 foreach ($f in $files) {
     try {
         if ($f.Length -gt 64KB -or $f.Length -eq 0) { throw 'Implausible file size' }
-        $d = Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+        $d = Read-SharedText $f.FullName | ConvertFrom-Json
         # PS 5.1 returns a string, PS 7 converts ISO strings to DateTime on its own
         $raw = $d.timestampUtc
         $ts  = if ($raw -is [datetime]) { [DateTimeOffset]::new($raw.ToUniversalTime()) }
@@ -106,15 +117,15 @@ foreach ($f in $files) {
         # Host identity = file name (not the content); normalize all values defensively
         $disks = @()
         foreach ($dk in @($d.disks)) {
-            if ($dk -and $dk.drive) { $disks += [pscustomobject]@{ drive = ([string]$dk.drive).ToUpperInvariant(); freePercent = (ConvertTo-NumOrNull $dk.freePercent); freeGB = (ConvertTo-NumOrNull $dk.freeGB) } }
+            if ($dk -and $dk.drive) { $disks += [pscustomobject]@{ drive = ([string]$dk.drive).ToUpperInvariant(); freePercent = (ConvertTo-NumOrNull $dk.freePercent 100); freeGB = (ConvertTo-NumOrNull $dk.freeGB) } }
         }
         $h = [pscustomobject]@{
             host           = $f.BaseName.ToUpperInvariant()
-            cpuPercent     = (ConvertTo-NumOrNull $d.cpuPercent)
-            memUsedPercent = (ConvertTo-NumOrNull $d.memUsedPercent)
-            uptimeHours    = (ConvertTo-NumOrNull $d.uptimeHours)
+            cpuPercent     = (ConvertTo-NumOrNull $d.cpuPercent 100)
+            memUsedPercent = (ConvertTo-NumOrNull $d.memUsedPercent 100)
+            uptimeHours    = (ConvertTo-NumOrNull $d.uptimeHours 1e6)
             disks          = $disks
-            sessions       = [pscustomobject]@{ active = (ConvertTo-NumOrNull $d.sessions.active); disconnected = (ConvertTo-NumOrNull $d.sessions.disconnected); total = (ConvertTo-NumOrNull $d.sessions.total) }
+            sessions       = [pscustomobject]@{ active = (ConvertTo-NumOrNull $d.sessions.active 10000); disconnected = (ConvertTo-NumOrNull $d.sessions.disconnected 10000); total = (ConvertTo-NumOrNull $d.sessions.total 10000) }
             ageSec         = [int][math]::Max(0, $age * 60)
         }
         if ($age -le $StaleMinutes) { $live.Add($h) }

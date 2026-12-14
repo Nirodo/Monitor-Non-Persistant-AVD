@@ -19,15 +19,21 @@ param(
     [string]$TokenFile         = (Join-Path $env:ProgramData 'AVD-PRTG\receiver.key'),
     [string]$NamePattern       = '^AVD-SH-\d+$',
     [int]   $MaxBodyBytes      = 65536,
-    [int]   $CleanupAfterHours = 24
+    [int]   $CleanupAfterHours = 24,
+    [int]   $MaxHosts          = 500      # a token holder cannot flood the inbox with invented host names
 )
 
 $ErrorActionPreference = 'Stop'
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
 
-$logFile = Join-Path (Split-Path -Parent $InboxPath) 'receiver.log'
+if ($Prefix -notmatch '^https://|^http://(localhost|127\.0\.0\.1)[:/]') { throw 'Prefix must be https:// (http only on localhost for tests).' }
+
+# Own subfolder: the receiver account may write there, but not into the script folder
+$logFile = Join-Path (Split-Path -Parent $InboxPath) 'logs\receiver.log'
 function Write-Log([string]$msg) {
     try {
+        $dir = Split-Path -Parent $logFile
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
         if ((Test-Path -LiteralPath $logFile) -and (Get-Item -LiteralPath $logFile).Length -gt 1MB) { Remove-Item -LiteralPath $logFile -Force }
         Add-Content -LiteralPath $logFile -Value ('{0:u} {1}' -f (Get-Date).ToUniversalTime(), $msg)
     } catch { }
@@ -46,7 +52,8 @@ function Test-Token([string]$provided) {
     for ($i = 0; $i -lt $tokenHash.Length; $i++) { $diff = $diff -bor ($h[$i] -bxor $tokenHash[$i]) }
     return ($diff -eq 0)
 }
-function ConvertTo-NumOrNull($v) { try { if ($null -eq $v -or "$v" -eq '') { $null } else { [double]$v } } catch { $null } }
+# Outside 0..$max (including NaN and Infinity) = no value
+function ConvertTo-NumOrNull($v, [double]$max = 1e9) { try { if ($null -eq $v -or "$v" -eq '') { return $null }; $n = [double]$v; if ($n -ge 0 -and $n -le $max) { $n } else { $null } } catch { $null } }
 function Send-Status($res, [int]$code, [string]$msg = '') {
     $res.StatusCode = $code
     if ($msg) {
@@ -64,8 +71,11 @@ $expectedPath = $basePath.TrimEnd('/') + '/metrics'
 $script:accepted = 0
 $script:rejected = 0
 $script:lastClean = [datetime]::MinValue
+$script:lastBeat  = [datetime]::MinValue
 
 function Write-Heartbeat {
+    if (((Get-Date) - $script:lastBeat).TotalSeconds -lt 25) { return }
+    $script:lastBeat = Get-Date
     try {
         $hb = [ordered]@{ timestampUtc = (Get-Date).ToUniversalTime().ToString('o'); accepted = $script:accepted; rejected = $script:rejected }
         [IO.File]::WriteAllText((Join-Path $InboxPath '_receiver.json'), ($hb | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
@@ -91,26 +101,33 @@ function Save-Metrics($raw) {
     $disks = @()
     foreach ($dk in @($d.disks | Select-Object -First 16)) {
         if ($dk -and ([string]$dk.drive) -match '^[A-Za-z]:$') {
-            $disks += [ordered]@{ drive = ([string]$dk.drive).ToUpperInvariant(); sizeGB = (ConvertTo-NumOrNull $dk.sizeGB); freeGB = (ConvertTo-NumOrNull $dk.freeGB); freePercent = (ConvertTo-NumOrNull $dk.freePercent) }
+            $disks += [ordered]@{ drive = ([string]$dk.drive).ToUpperInvariant(); sizeGB = (ConvertTo-NumOrNull $dk.sizeGB); freeGB = (ConvertTo-NumOrNull $dk.freeGB); freePercent = (ConvertTo-NumOrNull $dk.freePercent 100) }
         }
     }
     $clean = [ordered]@{
         schema         = 1
         host           = $hostName
         timestampUtc   = (Get-Date).ToUniversalTime().ToString('o')     # time of receipt, not the host's clock
-        cpuPercent     = (ConvertTo-NumOrNull $d.cpuPercent)
+        cpuPercent     = (ConvertTo-NumOrNull $d.cpuPercent 100)
         memTotalMB     = (ConvertTo-NumOrNull $d.memTotalMB)
         memUsedMB      = (ConvertTo-NumOrNull $d.memUsedMB)
-        memUsedPercent = (ConvertTo-NumOrNull $d.memUsedPercent)
-        uptimeHours    = (ConvertTo-NumOrNull $d.uptimeHours)
+        memUsedPercent = (ConvertTo-NumOrNull $d.memUsedPercent 100)
+        uptimeHours    = (ConvertTo-NumOrNull $d.uptimeHours 1e6)
         disks          = $disks
-        sessions       = [ordered]@{ active = (ConvertTo-NumOrNull $d.sessions.active); disconnected = (ConvertTo-NumOrNull $d.sessions.disconnected); total = (ConvertTo-NumOrNull $d.sessions.total) }
+        sessions       = [ordered]@{ active = (ConvertTo-NumOrNull $d.sessions.active 10000); disconnected = (ConvertTo-NumOrNull $d.sessions.disconnected 10000); total = (ConvertTo-NumOrNull $d.sessions.total 10000) }
     }
     $json  = $clean | ConvertTo-Json -Depth 5
     $final = Join-Path $InboxPath "$hostName.json"
     $tmp   = Join-Path $InboxPath "$hostName.json.tmp"
+    if (-not (Test-Path -LiteralPath $final) -and @(Get-ChildItem -LiteralPath $InboxPath -Filter '*.json' -File).Count -gt $MaxHosts) { return 'too many hosts' }
     [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
-    if (Test-Path -LiteralPath $final) { [IO.File]::Replace($tmp, $final, $null) } else { [IO.File]::Move($tmp, $final) }
+    # [NullString]::Value: a plain $null becomes "" and Replace throws. Retry: the probe may hold the file briefly.
+    for ($try = 1; ; $try++) {
+        try {
+            if (Test-Path -LiteralPath $final) { [IO.File]::Replace($tmp, $final, [NullString]::Value) } else { [IO.File]::Move($tmp, $final) }
+            break
+        } catch { if ($try -ge 5) { throw }; Start-Sleep -Milliseconds 100 }
+    }
     return $null
 }
 
@@ -128,8 +145,9 @@ try {
         $req = $ctx.Request; $res = $ctx.Response
         $ip  = $req.RemoteEndPoint.Address
         try {
-            if ($req.Url.AbsolutePath -ine $expectedPath)        { Send-Status $res 404 'not found'; $script:rejected++; continue }
-            if ($req.HttpMethod -ne 'POST')                      { Send-Status $res 405 'method not allowed'; $script:rejected++; continue }
+            # 404/405 are port scans, not rejected host data: not counted
+            if ($req.Url.AbsolutePath -ine $expectedPath)        { Send-Status $res 404 'not found'; continue }
+            if ($req.HttpMethod -ne 'POST')                      { Send-Status $res 405 'method not allowed'; continue }
             if (-not (Test-Token $req.Headers['X-AVD-Token']))   { Send-Status $res 401 'unauthorized'; $script:rejected++; Write-Log "401 from $ip"; continue }
             if ($req.ContentLength64 -gt $MaxBodyBytes)          { Send-Status $res 413 'too large'; $script:rejected++; continue }
 
@@ -148,7 +166,7 @@ try {
             else      { Send-Status $res 204; $script:accepted++ }
         }
         catch { Write-Log "ERROR ($ip): $($_.Exception.Message)"; try { Send-Status $res 500 'error' } catch { } }
-        finally { try { $res.Close() } catch { }; Invoke-Cleanup }
+        finally { try { $res.Close() } catch { }; Write-Heartbeat; Invoke-Cleanup }
     }
 }
 finally {

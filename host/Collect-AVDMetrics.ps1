@@ -73,8 +73,9 @@ try {
     try {
         $ts = Get-CimInstance Win32_PerfFormattedData_LocalSessionManager_TerminalServices
         $sessions.active       = [int]$ts.ActiveSessions
-        $sessions.disconnected = [int]$ts.InactiveSessions
-        $sessions.total        = [int]$ts.TotalSessions
+        # The counters include session 0 (services), which is never a user and always disconnected
+        $sessions.disconnected = [math]::Max(0, [int]$ts.InactiveSessions - 1)
+        $sessions.total        = [math]::Max(0, [int]$ts.TotalSessions - 1)
     } catch { Write-Log "Sessions not readable: $($_.Exception.Message)" }
 
     $payload = [ordered]@{
@@ -106,10 +107,16 @@ try {
     $tmp   = Join-Path $SharePath "$hostName.json.tmp"
     [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
     # Atomic replace (Move-Item -Force deletes the target first on PS 5.1)
-    if (Test-Path -LiteralPath $final) { [IO.File]::Replace($tmp, $final, $null) } else { [IO.File]::Move($tmp, $final) }
+    # [NullString]::Value: a plain $null becomes "" and Replace throws. Retry: the probe may hold the file briefly.
+    for ($try = 1; ; $try++) {
+        try {
+            if (Test-Path -LiteralPath $final) { [IO.File]::Replace($tmp, $final, [NullString]::Value) } else { [IO.File]::Move($tmp, $final) }
+            break
+        } catch { if ($try -ge 5) { throw }; Start-Sleep -Milliseconds 100 }
+    }
 
     # --- Clean up: files of old/renamed hosts ----------------------------------------------
-    Get-ChildItem -Path $SharePath -File -ErrorAction SilentlyContinue |
+    Get-ChildItem -LiteralPath $SharePath -File -ErrorAction SilentlyContinue |
         Where-Object { ($_.Name -replace '\.json(\.tmp)?$', '') -match $NamePattern -and $_.Name -match '\.json(\.tmp)?$' -and
                        $_.LastWriteTimeUtc -lt (Get-Date).ToUniversalTime().AddHours(-$CleanupAfterHours) } |
         Remove-Item -Force -ErrorAction SilentlyContinue

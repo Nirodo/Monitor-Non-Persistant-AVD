@@ -25,6 +25,7 @@ $target = Join-Path $env:ProgramData 'AVD-PRTG'
 New-Item -ItemType Directory -Path $target -Force | Out-Null
 # Lock down the folder: on multi-session hosts, users may otherwise create files in ProgramData (the task runs as SYSTEM!)
 icacls $target /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "icacls $target failed (exit code $LASTEXITCODE)" }
 Copy-Item -Path (Join-Path $PSScriptRoot 'Collect-AVDMetrics.ps1') -Destination $target -Force
 $script = Join-Path $target 'Collect-AVDMetrics.ps1'
 
@@ -35,6 +36,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Http') {
     $keyFile = Join-Path $target 'collector.key'
     New-Item -ItemType File -Path $keyFile -Force | Out-Null
     icacls $keyFile /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls $keyFile failed (exit code $LASTEXITCODE)" }
     [IO.File]::WriteAllText($keyFile, $Token, (New-Object Text.UTF8Encoding($false)))
     $scriptArgs = "-PushUrl `"$PushUrl`" -TokenFile `"$keyFile`""
     $dest = $PushUrl

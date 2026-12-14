@@ -85,7 +85,7 @@ Prerequisites: a **TLS certificate** in `LocalMachine\My` on the probe whose nam
 ```powershell
 .\Install-AVDReceiver.ps1 -CertThumbprint 'A1B2C3...' -AllowedSource '10.20.0.0/24'
 ```
-This creates: the inbox `C:\ProgramData\AVD-PRTG\inbox`, a random **token** `C:\ProgramData\AVD-PRTG\receiver.key` (readable only by SYSTEM / admins / Network Service), the URL reservation and TLS binding, a firewall rule (AVD subnet only) and the task `AVD-PRTG-Receiver` (starts at boot, restarts on failure).
+This creates: the inbox `C:\ProgramData\AVD-PRTG\inbox`, a random **token** `C:\ProgramData\AVD-PRTG\receiver.key` (readable only by SYSTEM / admins / Network Service), the URL reservation and TLS binding, a firewall rule (AVD subnet only) and the task `AVD-PRTG-Receiver` (starts at boot, restarted within a minute if it stops). The receiver logs to `C:\ProgramData\AVD-PRTG\logs\receiver.log`. The installer stops with an error if the port already has a certificate binding of another application.
 
 **2. Image:** pass the token (content of `receiver.key`) to the golden image build and run once as administrator
 ```powershell
@@ -95,7 +95,7 @@ On the hosts the token is stored in `C:\ProgramData\AVD-PRTG\collector.key`, rea
 
 **3. Probe:** set up the sensor script (see below) with `-SharePath 'C:\ProgramData\AVD-PRTG\inbox'`.
 
-How the receiver treats data: token check (constant-time), host name only according to `-NamePattern` and a character whitelist (no path traversal), only known fields are kept, max. 64 KB per request, and the **receiver sets the timestamp** (the clock of the hosts is irrelevant). A heartbeat (`_receiver.json`) shows in PRTG whether the receiver is alive.
+How the receiver treats data: token check (constant-time), host name only according to `-NamePattern` and a character whitelist (no path traversal), only known fields are kept, values outside their plausible range are dropped, max. 64 KB per request, max. 500 hosts (`-MaxHosts`), and the **receiver sets the timestamp** (the clock of the hosts is irrelevant). A heartbeat (`_receiver.json`) shows in PRTG whether the receiver is alive.
 
 ### Probe: sensor script and PRTG objects (both variants)
 
@@ -122,24 +122,23 @@ How the receiver treats data: token check (constant-time), host name only accord
 ## Behavior and limitations
 
 - **Red only for real errors:** the folder/share is not readable. No or few hosts online → green / neutral.
-- **A silent total failure becomes visible:** channel **"Corrupt files"** (warning if > 0: unreadable/implausible files, timestamps in the future, missing read permission) and, in variant B, **"Receiver age"** (warning > 120 s, error > 300 s) and **"Receiver rejected"**.
+- **A silent total failure becomes visible:** channel **"Corrupt files"** (warning if > 0: unreadable/implausible files, timestamps in the future, missing read permission) and, in variant B, **"Receiver age"** (warning > 120 s, error > 300 s) and **"Receiver rejected"** (requests with wrong token or bad data since the receiver started).
 - **Old host channels:** when a host disappears, its per-host channel simply stops delivering values and the sensor stays green. PRTG does **not** delete channels automatically. With frequently changing names, empty channels accumulate when using `-PerHost` (then omit `-PerHost` or re-create the sensor now and then).
 - **Empty pool:** aggregates such as "CPU max" are deliberately omitted in that case, otherwise e.g. "disk free min = 0" would raise a false alarm. Please verify in a test that PRTG accepts missing channels without an error.
 - **Limits** (CPU 80/95 %, RAM 85/95 %, disk free 15/10 %) are only applied by PRTG when a channel is **created**.
 - **Max. ~50 channels per sensor** (PRTG recommendation); the script caps per-host channels at 50 and says so in the sensor message.
 - **Time:** the age of a file is the worse of the timestamp inside the file and the file's modification time; timestamps in the future count as corrupt. In variant B the receiver sets the time.
-- **Sessions** come from the WMI performance class `LocalSessionManager\TerminalServices`. Compare once with `quser` on a host (is session 0 / console counted?). Right after sysprep the class may be briefly missing.
+- **Sessions** come from the WMI performance class `LocalSessionManager\TerminalServices`. Session 0 (services) is subtracted. Compare once with `quser` on a multi-session host. Right after sysprep the class may be briefly missing.
 - **Unicode / international:** the sensor output is pure ASCII (non-ASCII characters are `\uXXXX`-escaped), so umlauts and other Unicode characters in paths (e.g. `-SharePath '\\server\Freigabe-Übersicht'`) or messages work regardless of console encoding, and the collectors/receiver are language independent (no localized counter names). Channel names and messages are in English. Host names are limited to ASCII by `-NamePattern` and the receiver's whitelist.
 - **File encoding:** the `.ps1` files are UTF-8 **with BOM** (required by Windows PowerShell 5.1); keep it when editing.
 - **Security of variant B:** the token is part of the golden image (administrators can read it). If in doubt, rotate it (delete `receiver.key`, run `Install-AVDReceiver.ps1` again, rebuild the image). For stricter requirements, client certificates (mTLS, e.g. via Intune) would be the next step.
+- **Trust between hosts:** anyone holding the token (B) or write access to the share (A) can write data for any host name. The data is monitoring input, not proof.
 - **Not included:** FSLogix profile containers, services/processes, AVD host pool status from Azure. More metrics can be added as additional `-Metric` values.
 
 ## Test status
 
-- `probe/Get-AVDPoolMetrics.ps1` was tested with PowerShell 7 against sample data: all 5 metrics, empty pool, missing share, corrupt file, invalid values, timestamps in the future, stale hosts, Unicode paths.
-- `receiver/Receive-AVDMetrics.ps1` was tested live (HTTP instead of HTTPS, no Windows): valid requests, wrong/missing token, path traversal in the host name, foreign host name, invalid JSON, wrong method/path, oversized request.
-- An independent review of the scripts was done and its findings were incorporated.
-- **Not** tested on real Windows/PRTG: `host/*` (collector, task installation), `receiver/Install-AVDReceiver.ps1` (netsh / firewall / task) and execution under Windows PowerShell 5.1. Please verify on a test host and the probe before rolling out.
+- Tested on German Windows 11 with Windows PowerShell 5.1 and PowerShell 7: collector to folder and via HTTP (localhost, no TLS) to the receiver including repeated writes, implausible values, heartbeat under load, host limit, all 5 sensor metrics.
+- **Not** tested: both install scripts for real (task, netsh, firewall, permissions), HTTPS binding, PRTG itself, AVD multi-session hosts. Please verify on a test host and the probe before rolling out.
 
 ## License
 
