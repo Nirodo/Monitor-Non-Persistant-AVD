@@ -142,4 +142,4 @@ How the receiver treats data: token check (constant-time), host name only accord
 
 ## License
 
-No license has been chosen yet; add a `LICENSE` file (e.g. MIT) if you want others to reuse the scripts.
+[MIT](LICENSE)
