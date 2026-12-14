@@ -12,6 +12,7 @@ param(
     [Parameter(Mandatory)][string]$AllowedSource,    # e.g. the subnet of the AVD hosts: '10.20.0.0/24'
     [int]$Port = 8443,
     [int]$MaxHosts = 500,
+    [string]$NamePattern = '^AVD-SH-\d+$',   # host names to accept
     [string]$TaskName = 'AVD-PRTG-Receiver'
 )
 
@@ -73,7 +74,7 @@ New-NetFirewallRule -DisplayName 'AVD-PRTG Receiver' -Direction Inbound -Protoco
 
 # --- Scheduled task (starts at boot, restarts on failure) ---
 $action    = New-ScheduledTaskAction -Execute 'powershell.exe' `
-    -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`" -Prefix `"$prefix`" -InboxPath `"$inbox`" -TokenFile `"$key`" -MaxHosts $MaxHosts"
+    -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`" -Prefix `"$prefix`" -InboxPath `"$inbox`" -TokenFile `"$key`" -MaxHosts $MaxHosts -NamePattern `"$NamePattern`""
 # The repetition restarts a crashed receiver (ignored while it is running)
 $trigger   = @(
     (New-ScheduledTaskTrigger -Once -At '2000-01-01 00:00' -RepetitionInterval (New-TimeSpan -Minutes 1)),

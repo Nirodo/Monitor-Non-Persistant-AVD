@@ -17,7 +17,8 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Http')] [string]$PushUrl,
     [Parameter(ParameterSetName = 'Http')][string]$Token,            # alternative to -TokenSourceFile
     [Parameter(ParameterSetName = 'Http')][string]$TokenSourceFile,  # file that contains the token (is copied)
-    [string]$TaskName = 'AVD-PRTG-Collector'
+    [string]$TaskName = 'AVD-PRTG-Collector',
+    [string]$NamePattern = '^AVD-SH-\d+$'    # host names to monitor
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,7 +48,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Http') {
 }
 
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-    -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`" $scriptArgs"
+    -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`" -NamePattern `"$NamePattern`" $scriptArgs"
 
 # One-time trigger in the past + repetition every minute (indefinite on Windows 10/11 / Server 2016+) + startup trigger
 $trigger   = @(

@@ -232,7 +232,7 @@ switch ($Metric) {
         if (Test-Path -LiteralPath $hbFile) {
             $hbAge = [int][math]::Max(0, ($now.UtcDateTime - (Get-Item -LiteralPath $hbFile).LastWriteTimeUtc).TotalSeconds)
             $ch.Add((New-Chan 'Receiver age' $hbAge 'TimeSeconds' 0 120 300 $null $null))
-            try { $hb = Get-Content -LiteralPath $hbFile -Raw | ConvertFrom-Json; $ch.Add((New-Chan 'Receiver rejected' ([int]$hb.rejected) 'Count')) } catch { }
+            try { $hb = Get-Content -LiteralPath $hbFile -Raw | ConvertFrom-Json; $ch.Add((New-Chan 'Receiver rejected (5 min)' ([int]$hb.recentRejected) 'Count' 0 0 $null $null $null)) } catch { }
         }
         if ($n -gt 0) {
             $v = @($hosts | Where-Object { $null -ne $_.sessions.total })

@@ -73,13 +73,21 @@ $script:accepted = 0
 $script:rejected = 0
 $script:lastClean = [datetime]::MinValue
 $script:lastBeat  = [datetime]::MinValue
-$script:last401   = [datetime]::MinValue
+$script:lastLog   = @{}                                                   # status code -> time of the last log line
+$script:recent    = New-Object System.Collections.Generic.Queue[datetime] # rejections of the last 5 minutes
 
+function Add-Rejected([int]$code, [string]$msg) {
+    $script:rejected++
+    if ($script:recent.Count -lt 1000) { $script:recent.Enqueue((Get-Date)) }
+    # at most one line per status and minute: a flood must not slow down or rotate away the log
+    if ($msg -and (-not $script:lastLog.ContainsKey($code) -or ((Get-Date) - $script:lastLog[$code]).TotalSeconds -ge 60)) { $script:lastLog[$code] = Get-Date; Write-Log $msg }
+}
 function Write-Heartbeat {
     if (((Get-Date) - $script:lastBeat).TotalSeconds -lt 25) { return }
     $script:lastBeat = Get-Date
     try {
-        $hb = [ordered]@{ timestampUtc = (Get-Date).ToUniversalTime().ToString('o'); accepted = $script:accepted; rejected = $script:rejected }
+        while ($script:recent.Count -and $script:recent.Peek() -lt (Get-Date).AddMinutes(-5)) { [void]$script:recent.Dequeue() }
+        $hb = [ordered]@{ timestampUtc = (Get-Date).ToUniversalTime().ToString('o'); accepted = $script:accepted; rejected = $script:rejected; recentRejected = $script:recent.Count }
         [IO.File]::WriteAllText((Join-Path $InboxPath '_receiver.json'), ($hb | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
     } catch { Write-Log "Heartbeat: $($_.Exception.Message)" }
 }
@@ -123,7 +131,7 @@ function Save-Metrics($raw) {
     $tmp   = Join-Path $InboxPath "$hostName.json.tmp"
     if (-not (Test-Path -LiteralPath $final)) {
         # only recently active hosts count: files of rebuilt hosts stay for hours and must not lock out new ones
-        $since  = (Get-Date).ToUniversalTime().AddHours(-1)
+        $since  = (Get-Date).ToUniversalTime().AddMinutes(-10)
         $active = @(Get-ChildItem -LiteralPath $InboxPath -Filter '*.json' -File | Where-Object { $_.Name -ne '_receiver.json' -and $_.LastWriteTimeUtc -gt $since })
         if ($active.Count -ge $MaxHosts) { return 'too many hosts' }
     }
@@ -156,11 +164,8 @@ try {
             # 404/405 are port scans, not rejected host data: not counted
             if ($req.Url.AbsolutePath -ine $expectedPath)        { Send-Status $res 404 'not found'; continue }
             if ($req.HttpMethod -ne 'POST')                      { Send-Status $res 405 'method not allowed'; continue }
-            if (-not (Test-Token $req.Headers['X-AVD-Token']))   { Send-Status $res 401 'unauthorized'; $script:rejected++
-                # at most one log line per minute: a flood must not slow down or rotate away the log
-                if (((Get-Date) - $script:last401).TotalSeconds -ge 60) { $script:last401 = Get-Date; Write-Log "401 from $ip" }
-                continue }
-            if ($req.ContentLength64 -gt $MaxBodyBytes)          { Send-Status $res 413 'too large'; $script:rejected++; continue }
+            if (-not (Test-Token $req.Headers['X-AVD-Token']))   { Send-Status $res 401 'unauthorized'; Add-Rejected 401 "401 from $ip"; continue }
+            if ($req.ContentLength64 -gt $MaxBodyBytes)          { Send-Status $res 413 'too large'; Add-Rejected 413 "413 from $ip"; continue }
 
             # Read the body with a hard limit (also for chunked requests)
             $ms = New-Object IO.MemoryStream
@@ -170,10 +175,10 @@ try {
                 $ms.Write($buf, 0, $r)
                 if ($ms.Length -gt $MaxBodyBytes) { $tooBig = $true; break }
             }
-            if ($tooBig) { Send-Status $res 413 'too large'; $script:rejected++; continue }
+            if ($tooBig) { Send-Status $res 413 'too large'; Add-Rejected 413 "413 from $ip"; continue }
 
             $err = Save-Metrics ([Text.Encoding]::UTF8.GetString($ms.ToArray()))
-            if ($err) { Send-Status $res 400 $err; $script:rejected++; Write-Log "400 from ${ip}: $err" }
+            if ($err) { Send-Status $res 400 $err; Add-Rejected 400 "400 from ${ip}: $err" }
             else      { Send-Status $res 204; $script:accepted++ }
         }
         catch { Write-Log "ERROR ($ip): $($_.Exception.Message)"; try { Send-Status $res 500 'error' } catch { } }

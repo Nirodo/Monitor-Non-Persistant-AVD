@@ -4,7 +4,7 @@ Monitoring for **Azure Virtual Desktop (AVD) session hosts that are rebuilt all 
 
 Collected per host and as pool aggregate: **CPU, RAM, disk (free % / GB), sessions (active / disconnected / total), uptime**, plus a **pool overview** (hosts online, recently vanished hosts, corrupt data, health of the receiver).
 
-> Host naming scheme: `AVD-SH-<number>` (e.g. `AVD-SH-01`, `AVD-SH-05`). Only hosts matching this pattern are collected (`-NamePattern`, configurable).
+> Host naming scheme: `AVD-SH-<number>` (e.g. `AVD-SH-01`, `AVD-SH-05`). Only hosts matching this pattern are collected (`-NamePattern`: pass the same value to the installer(s) and to every sensor).
 
 ---
 
@@ -55,6 +55,8 @@ Nothing runs on the **master** (core server); it only needs the lookup file.
 
 ## Setup guide
 
+Scripts downloaded as a ZIP are blocked by Windows: run `Get-ChildItem -Recurse *.ps1 | Unblock-File` in the unpacked folder first. If the execution policy still blocks them, start them with `powershell -ExecutionPolicy Bypass -File <script> ...`.
+
 ### 0. Both variants: master (once)
 Copy `master/prtg.customlookup.avd.poolstate.ovl` to `C:\Program Files (x86)\PRTG Network Monitor\lookups\custom\` (on **every** core node in a cluster), then run
 **Setup → System Administration → Administrative Tools → "Load Lookups and File Lists"** (exact name depends on the PRTG version).
@@ -67,7 +69,7 @@ New-Item D:\Shares\PRTG-AVD -ItemType Directory
 New-SmbShare -Name 'PRTG-AVD$' -Path D:\Shares\PRTG-AVD -ChangeAccess 'DOMAIN\GRP-AVD-SessionHosts' -ReadAccess 'DOMAIN\<PROBE-COMPUTER>$'
 # NTFS: GRP-AVD-SessionHosts = Modify, probe computer account (or service account) = Read
 ```
-The hosts write as SYSTEM, i.e. as their **computer account**, so no passwords are stored in the image. Deliberately do **not** use "Domain Computers", otherwise any domain computer could forge or delete files. Put the computer accounts of the hosts into a dedicated AD group.
+The hosts write as SYSTEM, i.e. as their **computer account**, so no passwords are stored in the image. Deliberately do **not** use "Domain Computers", otherwise any domain computer could forge or delete files. Put the computer accounts of the hosts into a dedicated AD group. A rebuilt host must be a member **before** its reboot after the domain join (pre-staged computer object or automation). Otherwise its Kerberos ticket lacks the group and it cannot write until the next reboot or ticket renewal; `klist -li 0x3e7 purge` renews it at once.
 
 **2. Image:** run once as administrator while building the image
 ```powershell
@@ -95,7 +97,7 @@ On the hosts the token is stored in `C:\ProgramData\AVD-PRTG\collector.key`, rea
 
 **3. Probe:** set up the sensor script (see below) with `-SharePath 'C:\ProgramData\AVD-PRTG\inbox'`.
 
-How the receiver treats data: token check (constant-time), host name only according to `-NamePattern` and a character whitelist (no path traversal), only known fields are kept, values outside their plausible range are dropped, max. 64 KB per request, max. 500 hosts active within the last hour (`-MaxHosts`, also a parameter of the installer), and the **receiver sets the timestamp** (the clock of the hosts is irrelevant). A heartbeat (`_receiver.json`) shows in PRTG whether the receiver is alive.
+How the receiver treats data: token check (constant-time), host name only according to `-NamePattern` and a character whitelist (no path traversal), only known fields are kept, values outside their plausible range are dropped, max. 64 KB per request, max. 500 hosts active within the last 10 minutes (`-MaxHosts`, also a parameter of the installer), and the **receiver sets the timestamp** (the clock of the hosts is irrelevant). A heartbeat (`_receiver.json`) shows in PRTG whether the receiver is alive.
 
 ### Probe: sensor script and PRTG objects (both variants)
 
@@ -122,7 +124,7 @@ How the receiver treats data: token check (constant-time), host name only accord
 ## Behavior and limitations
 
 - **Red only for real errors:** the folder/share is not readable. No or few hosts online → green / neutral.
-- **A silent total failure becomes visible:** channel **"Corrupt files"** (warning if > 0: unreadable/implausible files, timestamps in the future, missing read permission) and, in variant B, **"Receiver age"** (warning > 120 s, error > 300 s) and **"Receiver rejected"** (requests with wrong token or bad data since the receiver started).
+- **A silent total failure becomes visible:** channel **"Corrupt files"** (warning if > 0: unreadable/implausible files, timestamps in the future, missing read permission) and, in variant B, **"Receiver age"** (warning > 120 s, error > 300 s) and **"Receiver rejected (5 min)"** (warning if > 0: wrong token, bad data or too many hosts). Not visible to the sensors: hosts that cannot reach the receiver at all (expired certificate, firewall, DNS) or, in variant A, cannot write to the share. That looks like an empty pool. Add a PRTG **SSL certificate sensor** on port 8443 and, if hosts must always run, a lower limit on **"Hosts online"**.
 - **Old host channels:** when a host disappears, its per-host channel simply stops delivering values and the sensor stays green. PRTG does **not** delete channels automatically. With frequently changing names, empty channels accumulate when using `-PerHost` (then omit `-PerHost` or re-create the sensor now and then).
 - **Empty pool:** aggregates such as "CPU max" are deliberately omitted in that case, otherwise e.g. "disk free min = 0" would raise a false alarm. Please verify in a test that PRTG accepts missing channels without an error.
 - **Limits** (CPU 80/95 %, RAM 85/95 %, disk free 15/10 %) are only applied by PRTG when a channel is **created**.
