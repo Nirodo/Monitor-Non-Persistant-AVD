@@ -15,19 +15,47 @@ host gone → sensors red, new host → add it manually.
 
 **Solution: aggregator pattern.** The hosts **report themselves** (push). The PRTG probe only reads **files** and turns them into sensor channels. There is exactly **one virtual device** ("AVD Session Host Pool"). A host that stops reporting is simply "not there", which is not an error.
 
+**Variant A: SMB share**
+
+```mermaid
+flowchart LR
+    subgraph H["Session hosts (AD domain)"]
+        C["AVD-SH-n<br>Collect-AVDMetrics.ps1<br>SYSTEM, every minute"]
+    end
+    subgraph P["File server / PRTG probe"]
+        S[("Share PRTG-AVD$<br>HOST.json")]
+        G["Get-AVDPoolMetrics.ps1<br>every 60 s, stale after 3 min"]
+    end
+    subgraph M["PRTG core"]
+        D["Device AVD Pool<br>5 sensors + lookup"]
+    end
+    C -- "SMB write<br>(computer account)" --> S
+    S -- "read by" --> G
+    G -- "JSON result" --> D
 ```
- AVD session hosts (golden image)             PRTG probe                         PRTG core / master
- ┌──────────────────────────┐   Variant A     ┌──────────────────────────┐
- │ Scheduled task (SYSTEM)  │ ── SMB share ─▶ │  Folder / share with     │
- │ Collect-AVDMetrics.ps1   │                 │  AVD-SH-xx.json          │
- │ every minute             │   Variant B     │      ▲                   │
- │                          │ ─ HTTPS POST ─▶ │  Receive-AVDMetrics.ps1  │
- └──────────────────────────┘                 │  (variant B only)        │
-                                              │      │ reads             │        ┌────────────────────────┐
-                                              │  Get-AVDPoolMetrics.ps1 ─ JSON ──▶│ 1 device "AVD Pool"    │
-                                              │  (EXE/Script Advanced)   │        │ 5 sensors, lookup .ovl │
-                                              └──────────────────────────┘        └────────────────────────┘
+
+**Variant B: HTTP push**
+
+```mermaid
+flowchart LR
+    subgraph H["Session hosts (Entra-joined)"]
+        C["AVD-SH-n<br>Collect-AVDMetrics.ps1<br>SYSTEM, every minute"]
+    end
+    subgraph P["PRTG probe"]
+        R["Receive-AVDMetrics.ps1<br>NETWORK SERVICE<br>checks token, host name, values"]
+        I[("inbox<br>HOST.json<br>_receiver.json")]
+        G["Get-AVDPoolMetrics.ps1<br>every 60 s, stale after 3 min"]
+    end
+    subgraph M["PRTG core"]
+        D["Device AVD Pool<br>5 sensors + lookup"]
+    end
+    C -- "HTTPS POST :8443<br>+ token" --> R
+    R -- writes --> I
+    I -- "read by" --> G
+    G -- "JSON result" --> D
 ```
+
+A host without new data for 3 minutes drops out of "Hosts online", counts as "gone" for up to 1 h, and its file is deleted after 24 h.
 
 | Variant | When to use | How does the data reach the probe? |
 |---|---|---|
