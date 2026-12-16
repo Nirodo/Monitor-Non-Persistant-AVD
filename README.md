@@ -149,6 +149,61 @@ How the receiver treats data: token check (constant-time), host name only accord
 
 ---
 
+## Alternatives (not implemented here)
+
+Neither option is part of this repository, and neither has been tested.
+
+### C: Host pool sensor via the Azure API
+
+Useful **in addition** to A or B: it shows Azure's view (available hosts, drain mode, session usage), but no CPU, RAM or disk.
+
+```mermaid
+flowchart LR
+    subgraph AZ["Azure"]
+        API["AVD host pool API<br>host status, drain mode, sessions"]
+    end
+    subgraph P["PRTG probe"]
+        S["Host pool script<br>EXE/Script Advanced<br>service principal, read only"]
+    end
+    subgraph M["PRTG core"]
+        D["Pool device<br>1 additional sensor"]
+    end
+    API -- "HTTPS 443" --> S
+    S -- "XML result" --> D
+```
+
+- Existing community script: [kkuderko/Azure-AVD-Host-Pool-Status](https://github.com/kkuderko/Azure-AVD-Host-Pool-Status). Last commit June 2022 and no license file when checked in December 2026.
+- Needs the Az modules on the probe, outbound access to Azure and a service principal. The role "Desktop Virtualization Reader" covers the read access.
+- Its limits: error at 0 available hosts, warning for any host in drain mode, session usage warning at 75 % and error at 95 %.
+- The client secret is passed as a sensor parameter. The usage calculation is not guarded against 0 available hosts.
+
+### D: Query every VM directly via WMI
+
+Only sensible if host names stay the same after a rebuild. A and B already deliver CPU, RAM and disk without one PRTG device per VM.
+
+```mermaid
+flowchart LR
+    subgraph H["Session hosts with stable names"]
+        V["AVD-01 to AVD-n<br>WMI and firewall enabled in the image"]
+    end
+    subgraph P["PRTG probe"]
+        W["One device per VM<br>Ping as master object<br>WMI sensors"]
+        A["Auto-pause script (optional)<br>Get-AzVM -Status"]
+    end
+    subgraph M["PRTG core"]
+        D["Devices, alarms"]
+    end
+    V -- "Ping + WMI" --> W
+    W -- results --> D
+    A -- "API pause.htm" --> D
+```
+
+- With Ping as master object, the other sensors pause while a VM is off. The Ping sensor itself still shows "Down" unless the device is paused through the PRTG API. No setting that turns it into a warning was found in the [Ping sensor manual](https://www.paessler.com/manuals/prtg/ping_sensor).
+- Whether PRTG's WMI sensors work against Entra-joined hosts has not been verified.
+- Do not put a PRTG API key into the session host image (for example in a shutdown script): every host would carry it.
+
+---
+
 ## Behavior and limitations
 
 - **Red only for real errors:** the folder/share is not readable. No or few hosts online → green / neutral.
